@@ -211,10 +211,193 @@ scaffoldC   genome2
 scaffoldD   genome2
 ```
 
+## API
+
+When installing the `ptn-set-transformer` library from this repository, the model and datamodule classes are available from the `pst` namespace.
+
+### Model API
+
+The primary classes needed are the `ProteinSetTransformer`, which is a subclass of the PyTorch Lightning `lightning.LightningModule`. Thus, `ProteinSetTransformer` has the following methods common to `LightningModule` that can be overwritten:
+
+- `training_step`
+- `predict_step`
+- `configure_optimizers`
+- `forward`
+
+If dramatic changes to the training setup or objective are desired, you will want to subclass the `BaseProteinSetTransformer` to define these changes. See the [finetuning section](#finetuning-vpst) for more information.
+
+`ProteinSetTransformer` is a wrapper around the `SetTransformer` (defined in `pst.nn.models`) class which contains the encoder-decoder layers. `SetTransformer` internally uses PyTorch Geometric graph formatting. Graph formatted data account for the fact that each genome encodes a different number of proteins, as graphs would contain different numbers of nodes.
+
+The `forward` method of the `SetTransformer` first encodes the protein embeddings using self-attention along edges of adjacent proteins (based on the order of encoding in the genome). Each encoding layer `MultiheadAttentionConv` is defined in `pst.nn.layers` and uses the standard scaled dot product attention with residual connections.
+
+Then, these contextualized protein embeddings are decoded using a `MultiheadAttentionPooling` layer. This layer has a learnable *d*-dimensional seed vector that is used as the query along with the protein embeddings as the key and value for scaled dot product attention. The attention weights from the attention project are softmax normalized and used to weight each protein embedding for a weighted average, producing a genome embedding.
+
+#### Model Config
+
+To instantiate a `ProteinSetTransformer`, the Pydantic config `ModelConfig` is needed which has the following schema:
+
+```python
+### Note: these are defined in pst.nn.config
+
+from pydantic import BaseModel
+
+class ModelConfig(BaseModel):
+    in_dim: int
+    out_dim: int
+    num_heads: int
+    n_enc_layers: int
+    embed_scale: int
+    dropout: float
+    layer_dropout: float
+    proj_cat: bool
+    compile: bool
+    optimizer: OptimizerConfig
+    loss: LossConfig
+    augmentation: AugmentationConfig
+
+class OptimizerConfig(BaseModel):
+    lr: float
+    weight_decay: float
+    betas: tuple[float, float]
+    warmup_steps: int
+    use_scheduler: bool
+
+class AugmentationConfig(BaseModel):
+    sample_rate: float
+
+class LossConfig(BaseModel):
+    margin: float
+    sample_scale: float
+    no_negatives_mode: NO_NEGATIVES_MODES
+```
+
+#### Instantiating a PST
+
+With a `ModelConfig` instance, you can create a PST model like this:
+
+```python
+from pst import ModelConfig
+from pst import ProteinSetTransformer as PST
+
+# ideally this is read from some external info like command line values
+config = ModelConfig.default()
+model = PST(config)
+```
+
+Alternatively, if you are starting from a pretrained model checkpoint, then you can instantiate a model that uses these pretrained weights like this:
+
+```python
+from pst import ProteinSetTransformer as PST
+
+checkpoint_file = "" # should be a real file path
+model = PST.from_pretrained(checkpoint_file)
+```
+
+The model config is internally created by the `.from_pretrained` class method since the attributes are stored in the trained model's checkpoint.
+
+### Datamodule API and graph-formatted data
+
+The `forward` method (and any other data-facing method) of `ProteinSetTransformer` require graph-formatted data. We use the standards set by PyTorch Geometric to model our `pst.GenomeGraph` after. In this setup, each genome is viewed as a graph (`pst.GenomeGraph`), and proteins are nodes in this graph. The protein nodes are connected if they are adjacently encoded in the genome (subject to hyperparameters). Each protein node is represented by its corresponding protein embedding (`x`).
+
+The attributes of a `GenomeGraph` object look like this:
+
+```python
+class GenomeGraph:
+    x: torch.Tensor # shape: [N, d] <- protein embeddings
+    edge_index: torch.Tensor # shape: [2, E] <- define protein-protein connections
+    num_proteins: int # <- number of proteins encoded by this genome, ie number of nodes
+    class_id: int # <- optional class ID for genome/graph level class
+    strand: torch.Tensor # shape: [N] <- strand of each protein
+    pos: torch.Tensor # shape: [N, 1] <- integer tensor that counts from 0 to N-1
+    y: torch.Tensor | None # <- optional label tensor for this genome graph
+```
+
+For a collection of `GenomeGraph`s, such as in a minibatch, each protein embedding tensor from each genome are stacked. We use an index pointer (`ptr`) to keep track of the start and stop positions for the proteins belonging to each genome. This allows efficient random access.
+
+The `pst.GenomeDataset` handles creating batches of `GenomeGraph`s. However, the specific batch object is a `GenomeDataBatch` with the following fields:
+
+```python
+class GenomeGraphBatch:
+    x: torch.Tensor # shape: [N, d] <- stacked protein embeddings
+    edge_index: torch.Tensor # shape: [2, E] <- define protein-protein connections
+    num_proteins: torch.Tensor # <- number of proteins encoded by each genome
+    class_id: torch.Tensor # <- optional class ID for genome/graph level class for each genome
+    strand: torch.Tensor # shape: [N] <- strand of each protein in all genomes
+    pos: torch.Tensor # shape: [N, 1] <- integer tensor that counts from 0 to N-1 for each genome
+    y: torch.Tensor | None # <- optional label tensor for each genome
+    ### new fields
+    ptr: torch.Tensor # shape: [num genomes + 1] <- index pointer to compute offsets
+    batch: torch.Tensor # shape: [N] <- assigns each protein node to a unique genome ID
+```
+
+The protein-protein edges (`edge_index`) for each genome graph are computed on the fly upon instantiating a `GenomeDataset`. This is because there are 2 hyperparameters that control the connectivity of the genome graphs: `chunk_size` and `threshold`. `chunk_size` determines the total number of nodes that can belong to subgraphs, while `threshold` determines the maximum distance in number of proteins that each protein will be connected to. A `threshold` value of -1 indicates no maximum distance and leads to each subgraph being fully connected. The value of `chunk_size` determines the number of subgraphs for each genome: ![How genome graph chunking works](how_pst_genome_chunking_works.png)
+
+This chunking is used for memory efficiency but may also reflect the real evolutionary pressures of genes that are encoded near each other. This is also support for sparsifying these subgraphs by changing the value to the `--threshold` command line option, which gets sent to the `DataConfig.threshold` parameter. This was not used for pretraining the original vPSTs, but this option is available.
+
+To store data that fits the above data models, `.h5` files are required with the following fields:
+
+```txt
+dataset.h5:
+  - data: stores the stacked protein embeddings (maps to x)
+  - ptr: offsets needed to randomly access all proteins from each genome from the data field
+  - sizes: number of proteins for each genome
+  - strand: protein encoding strand for each protein
+```
+
+Note that `class_id` is optional. If not provided in the `.h5` file, all genomes will default to the same class (which will probably not be used pending the model's training loop).
+
+If you follow the information provided above for [generating protein embeddings from FASTA files](#1-esm2-protein-embeddings) and [converting these embeddings to the required graph format](#2-convert-protein-embeddings-to-graph-format), your file format should be taken care of.
+
 ### Finetuning vPST
+
+Our model class `ProteinSetTransformer` is a `lightning.LightningModule` subclass from PyTorch Lightning.
+
+We make use of Pydantic schema models as the config for our model, but you can load a pretrained model from a PyTorch checkpoint like this:
+
+```python
+from pst.nn.modules import ProteinSetTransformer as PST
+
+ckptfile = "pst-small_trained_model.ckpt"
+model = PST.from_pretrained(ckptfile)
+```
+
+Similarly, to load a pretained `GenomeDatamodule`, you can do the following. Note: the `chunk_size` for each genome graph were tuned in the pretrained vPSTs.
+
+```python
+from pst.data.modules import GenomeDatamodule
+
+ckptfile = "pst-small_trained_model.ckpt"
+new_data_file = "new_data.graphfmt.h5
+datamodule = GenomeDatamodule.from_pretrained(ckptfile, new_data_file)
+```
+
+You still need to give the file location for the graph-formatted `.h5` file.
+
+TODO: describe the `pst.GenomeDataModule` class. <- this might be better in a pytorch lightning integration section
 
 #### With the same genome-level triplet loss objective
 
+TODO: We are adding a finetuning command line mode for this since this is basically the same as training a model but starting from a pretrained model.
+
 #### With a new loss objective
 
-### Training a new PST
+We have provided a code example in with this repository at [examples/finetuning.ipynb](https://github.com/AnantharamanLab/protein_set_transformer/blob/main/examples/finetuning.ipynb). This covers the case of a new objective that focuses on either genome- or protein-level tasks.
+
+In brief, you need to subclass either `pst.BaseProteinSetTransformer` for genome tasks (or dual genome/protein tasks) OR `pst.BaseProteinSetTransformerEncoder` for protein-only tasks.
+
+The subclassed models must define the following methods:
+
+1. `setup_objective` - should return a callable that can be used to compute the loss
+    - If the loss function requires a tunable state that, such as the margin and scaling factor of triplet loss, then a custom loss and model config can be defined using `pst.BaseLossConfig` and `pst.BaseModelConfig`, respectively.
+    - The custom loss config must be used to override the loss field in the custom model config.
+2. `forward` - which defines the model's forward pass, including the data handling and loss computation
+
+Optionally but probably recommended, you will need to update the custom model's `__init__` method to define new trainable layers needed for the new model objective.
+
+### Training a new (genomic) PST
+
+All functionality to do this is embedded in the `pst train` command line mode.
+
+To tune hyperparameters, there is also the `pst tune` command line mode that leverages a custom library we built on [Lightning Fabric](https://lightning.ai/docs/fabric/stable/) called [Lightning CrossVal](https://github.com/cody-mar10/lightning-crossval). This library enables epoch synchronized hyperparameter tuning through cross validation. The cross validation strategy can be defined using the `lightning-cv` framework.
+
+TODO: better description of the training and hyper parameter tuning process.
