@@ -33,7 +33,7 @@ pip install . #<- notice the [dot]
 
 ```bash
 # setup torch first -- conda does this so much better than pip
-mamba create -n pst -c pytorch -c nvidia -c pyg -c conda-forge 'python<3.12' 'pytorch>=2.0' pytorch-cuda=11.8 pyg torch_scatter
+mamba create -n pst -c pytorch -c nvidia -c pyg -c conda-forge 'python<3.12' 'pytorch>=2.0' pytorch-cuda=11.8 pyg pytorch-scatter
 
 mamba activate pst
 
@@ -73,7 +73,6 @@ You can use the test data for a test prediction run:
 ```bash
 pst predict \
     --file test/test_data.graphfmt.h5 \ # this is in the git repo
-    --accelerator cpu \
     --checkpoint pstdata/pst-small_trained_model.ckpt \
     --outdir test_run
 ```
@@ -86,7 +85,8 @@ There should be 3 fields in the prediciton file:
 
 1. `attn` which contains the per-protein attention values (shape: $N_{prot} \times N_{heads}$)
 2. `ctx_ptn` which contains the contextualized PST protein embeddings (shape: $N_{prot} \times D$)
-3. `data` which contains the PST genome embeddings (shape: $N_{genome} \times D$)
+3. `genome` which contains the PST genome embeddings (shape: $N_{genome} \times D$)
+    - Prior to version `1.2.0`, this was called `data`.
 
 ## Data availability
 
